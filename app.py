@@ -1,89 +1,90 @@
 import os
+import json
+import logging
+from flask import Flask, render_template, request, jsonify
 import stripe
-import pymongo
-import requests
+from config import STRIPE_WEBHOOK_SECRET, STRIPE_SECRET_KEY
 from datetime import datetime, timedelta
-from flask import Flask, request, jsonify
-
-# Load environment variables
-stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
-STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET")
-MONGO_DB = os.getenv("MONGO_DB")
-BOT_TOKEN = os.getenv("BOT_TOKEN")
+from pymongo import MongoClient
+from config import MONGO_DB
 
 app = Flask(__name__)
+stripe.api_key = STRIPE_SECRET_KEY
+
+# Sync Mongo client for webhook
+if MONGO_DB:
+    mongo_client = MongoClient(MONGO_DB)
+    mongo_db = mongo_client["premium"]
+    premium_collection = mongo_db["premium_db"]
+else:
+    premium_collection = None
+
+logger = logging.getLogger(__name__)
+
 
 @app.route("/")
-def home():
-    return "✅ Stripe Webhook Service is Running (Render)"
+def welcome():
+    return render_template("welcome.html")
 
-@app.route('/stripe-webhook', methods=['POST'])
+
+@app.route("/webhook/stripe", methods=["POST"])
 def stripe_webhook():
     payload = request.get_data(as_text=True)
-    sig_header = request.headers.get('Stripe-Signature')
-
+    sig_header = request.headers.get("Stripe-Signature")
+    
+    if not STRIPE_WEBHOOK_SECRET:
+        logger.warning("STRIPE_WEBHOOK_SECRET not set")
+        return jsonify({"status": "error", "message": "Webhook secret not configured"}), 400
+    
     try:
         event = stripe.Webhook.construct_event(
             payload, sig_header, STRIPE_WEBHOOK_SECRET
         )
     except ValueError:
-        print("Invalid payload")
-        return 'Invalid payload', 400
+        logger.error("Invalid payload")
+        return jsonify({"status": "error"}), 400
     except stripe.error.SignatureVerificationError:
-        print("Invalid signature")
-        return 'Invalid signature', 400
-
-    # Handle successful checkout
-    if event['type'] == 'checkout.session.completed':
-        session = event['data']['object']
-        metadata = session.get('metadata', {})
-        user_id = metadata.get('user_id')
-        plan = metadata.get('plan', '1_month')
-
+        logger.error("Invalid signature")
+        return jsonify({"status": "error"}), 400
+    
+    if event["type"] == "checkout.session.completed":
+        session = event["data"]["object"]
+        user_id = session.get("metadata", {}).get("user_id")
+        plan_type = session.get("metadata", {}).get("plan_type", "1month")
+        
         if user_id:
-            try:
-                user_id = int(user_id)
-                days_map = {
-                    "1_month": 30,
-                    "3_months": 90,
-                    "1_year": 365
-                }
-                days = days_map.get(plan, 30)
-                expire_date = datetime.utcnow() + timedelta(days=days)
+            user_id = int(user_id)
+            if plan_type == "1year":
+                expire_date = datetime.utcnow() + timedelta(days=365)
+            elif plan_type == "3month":
+                expire_date = datetime.utcnow() + timedelta(days=90)
+            else:
+                expire_date = datetime.utcnow() + timedelta(days=30)
+            
+            if premium_collection is not None:
+                try:
+                    premium_collection.update_one(
+                        {"_id": user_id},
+                        {"$set": {"expire_date": expire_date}},
+                        upsert=True
+                    )
+                    logger.info(f"Premium activated for user {user_id} via Stripe ({plan_type})")
+                except Exception as e:
+                    logger.error(f"DB update error: {e}")
+    
+    return jsonify({"status": "success"}), 200
 
-                # Update MongoDB
-                client = pymongo.MongoClient(MONGO_DB)
-                db = client["premium"]["premium_db"]
-                db.update_one(
-                    {"_id": user_id},
-                    {"$set": {"expire_date": expire_date}},
-                    upsert=True
-                )
-                print(f"Premium activated for user {user_id} until {expire_date}")
 
-                # Send notification to user via Telegram
-                plan_name = plan.replace("_", " ").title()
-                message_text = (
-                    f"🎉 <b>Payment Successful!</b>\n\n"
-                    f"Your <b>{plan_name}</b> premium plan has been activated.\n"
-                    f"Valid until: <b>{expire_date.strftime('%Y-%m-%d')}</b>\n\n"
-                    f"Use /myplan to check your subscription."
-                )
-                requests.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                    data={
-                        "chat_id": user_id,
-                        "text": message_text,
-                        "parse_mode": "HTML"
-                    },
-                    timeout=10
-                )
-            except Exception as e:
-                print(f"Error processing payment: {e}")
+@app.route("/success")
+def payment_success():
+    return "✅ Payment successful! Your premium will be activated shortly. Check /myplan in the bot."
 
-    return jsonify({'status': 'success'}), 200
+
+@app.route("/cancel")
+def payment_cancel():
+    return "Payment cancelled. You can try again with /pay in the bot."
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 10000))
+    port = int(os.environ.get("PORT", 8000))
     app.run(host="0.0.0.0", port=port)
